@@ -1,6 +1,6 @@
 import sys
 import asyncio
-import time
+import random, time, json
 from test_avant_apres import decode_pob_code, read_stats
 from pob_mcp.bridge import BridgeError, BridgeManager
 from pob_mcp.locate import locate_luajit, locate_pob
@@ -59,6 +59,13 @@ def predict_dps(k, mult_list):
 	for mult in mult_list:
 		total_dps *= mult
 	return total_dps
+
+def random_set(pool, n):
+	"""Return a random set of n gems from the pool (of different families)"""
+	chosen = random.sample(pool, n)
+	while len({family(gem["name"]) for gem in chosen}) != n:
+		chosen = random.sample(pool, n)
+	return chosen
 
 async def load_build(bridge, source):
 	"""load current pob build"""
@@ -119,27 +126,8 @@ async def change_gem(bridge, group_num, old_gem, new_gem):
 	await bridge.call("set_gem", {**params, "enabled": True})
 	return new_dps["CombinedDPS"]
 
-
-async def test_independance(bridge, groupe_principal, gems, candidates, dps_without_gem, with_gem):
-	"""Build a table for each candidate showing change of dps for gems already used"""
-	resultats = {}
-	for candidate in candidates:
-		resultats[candidate["name"]] = {}
-		for old_gem in gems:
-			new_dps = await change_gem(bridge, groupe_principal["index"], old_gem, candidate)
-			r = new_dps / dps_without_gem[old_gem["nameSpec"]]
-			resultats[candidate["name"]][old_gem["nameSpec"]] = r
-	print(f'résultats : {resultats}')
-
-	check = await read_stats(bridge)
-	if abs(check["CombinedDPS"] - with_gem["CombinedDPS"]) < 1e-6 * max(1.0, abs(with_gem["CombinedDPS"])):
-		print("Build remis à son état de départ")
-	else:
-		print("Build pas réinitialisé")
-
 async def compute_multipliers(bridge, groupe_num, candidates, gems, dps_without_gem, start_dps):
 	"""return all combinaison"""
-	# List of all dps change for available gems instead of chaos
 	all_combinaison = []
 	old_gem = find_gem(gems, "nameSpec", "Chaos Mastery")
 	if old_gem is None:
@@ -148,7 +136,7 @@ async def compute_multipliers(bridge, groupe_num, candidates, gems, dps_without_
 
 	# All candidates
 	for gem in candidates:
-		new_dps = await change_gem(bridge, groupe_num, old_gem, gem)	
+		new_dps = await change_gem(bridge, groupe_num, old_gem, gem)
 		m = new_dps / dps_without_gem[old_gem["nameSpec"]]
 		dic = {"name": gem["name"], "m": m, "gemId": gem["gemId"], "present": False}
 		all_combinaison.append(dic)
@@ -181,21 +169,24 @@ async def measure_set(bridge, groupe_num, current_gems, new_gems):
 		await bridge.call("set_gem", {**params, "enabled": True})
 	return dps_new_gems["CombinedDPS"]
 
-async def test_interaction(bridge, groupe_num, gems, all_combinaison, k):
-	"""Compare prédit et réel pour 3 ensembles : base + Extraction, base + Chaos Attunement, base + les deux"""
-	base = [find_gem(all_combinaison, "name", nom) for nom in ["Zenith II", "Rapid Casting III", "Deliberation"]]
-	extraction = find_gem(all_combinaison, "name", "Extraction")
-	attunement = find_gem(all_combinaison, "name", "Chaos Attunement")
-	tests = {
-		"Extraction": base + [extraction],
-		"Chaos Attunement": base + [attunement],
-		"les deux": base + [extraction, attunement],
-	}
-	for label, gem_set in tests.items():
-		real = await measure_set(bridge, groupe_num, gems, gem_set)
-		predicted = predict_dps(k, [g["m"] for g in gem_set])
-		ecart = (real - predicted) / predicted * 100
-		print(f"{label:<20} prédit {predicted:>10,.0f}  réel {real:>10,.0f}  écart {ecart:+.2f}%")
+async def build_dataset(bridge, groupe_num, gems, pool, n_samples):
+	"""Build a dataset of n_samples sets of gems from the pool"""
+	start_time = time.time()
+	dataset = []
+	seen = set()
+	while len(dataset) < n_samples:
+		chosen = random_set(pool, 5)
+		combinaison = tuple(sorted(g["name"] for g in chosen))
+		if combinaison in seen:
+			continue
+		seen.add(combinaison)
+		dps = await measure_set(bridge, groupe_num, gems, chosen)
+		dataset.append({"gems": chosen, "dps": dps})
+	end_time = time.time()
+	with open("dataset.json", encoding="utf-8", mode="w") as f:
+		json.dump(dataset, f, ensure_ascii=False, indent=1)
+	print(f"Dataset built in {end_time - start_time:.2f} seconds")
+	return dataset
 
 async def analyse_build(bridge, source):
 	await load_build(bridge, source)
@@ -224,16 +215,11 @@ async def analyse_build(bridge, source):
 	print(f'total dps: {total_dps}')
 
 	sorted_all_combinaison = sorted(all_combinaison, key=lambda gem: gem["m"], reverse=True)
-	best_gems_A = best_set(sorted_all_combinaison, [])
-	best_gems_B = best_set(sorted_all_combinaison, ["Extraction", "Unleash"])
-	dps_A_real = await measure_set(bridge, groupe_principal["index"], gems, best_gems_A)
-	dps_B_real = await measure_set(bridge, groupe_principal["index"], gems, best_gems_B)
 
-	m_A = [g["m"] for g in best_gems_A]
-	dps_A_predicted = predict_dps(k, m_A)
-
-	m_B = [g["m"] for g in best_gems_B]
-	dps_B_predicted = predict_dps(k, m_B)
+	pool = [g for g in all_combinaison if abs(g["m"] - 1) > 0.001 and g["m"] >= 0.5]
+	dataset = await build_dataset(bridge, groupe_principal["index"], gems, pool, 500)
+	print(dataset)
+	# print_tableau(sorted_all_combinaison, 15)
 
 	check = await read_stats(bridge)
 	if abs(check["CombinedDPS"] - with_gem["CombinedDPS"]) < 1e-6 * max(1.0, abs(with_gem["CombinedDPS"])):
@@ -241,12 +227,6 @@ async def analyse_build(bridge, source):
 	else:
 		print("Build pas réinitialisé")
 
-	ecart_A = (dps_A_real - dps_A_predicted) / dps_A_predicted * 100
-	ecart_B = (dps_B_real - dps_B_predicted) / dps_B_predicted * 100
-	print(f'DPS prédit pour A : {dps_A_predicted:,.0f}, DPS réel: {dps_A_real:,.0f}\n Ecart: {ecart_A:+.2f}%')
-	print(f'DPS prédit pour B : {dps_B_predicted:,.0f}, DPS réel: {dps_B_real:,.0f}\n Ecart: {ecart_B:+.2f}%')
-
-	await test_interaction(bridge, groupe_principal["index"], gems, all_combinaison, k)
 async def calcul_dps(file):
 	pob = locate_pob()
 	luajit = locate_luajit()
@@ -263,4 +243,3 @@ async def calcul_dps(file):
 if __name__ == "__main__":
 	asyncio.run(calcul_dps(sys.argv[1]))
 
-	
