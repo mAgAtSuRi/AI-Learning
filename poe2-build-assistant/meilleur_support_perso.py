@@ -169,6 +169,16 @@ async def measure_set(bridge, groupe_num, current_gems, new_gems):
 		await bridge.call("set_gem", {**params, "enabled": True})
 	return dps_new_gems["CombinedDPS"]
 
+async def measure_swaps(bridge, groupe_num, gems, candidates):
+	"""Measure the dps of all swaps between gems and candidates"""
+	swaps = {}
+	for gem in gems:
+		swaps[gem["nameSpec"]] = {}
+		for candidate in candidates:
+			new_dps = await change_gem(bridge, groupe_num, gem, candidate)
+			swaps[gem["nameSpec"]][candidate["name"]] = new_dps
+	return swaps
+
 async def build_dataset(bridge, groupe_num, gems, pool, n_samples):
 	"""Build a dataset of n_samples sets of gems from the pool"""
 	start_time = time.time()
@@ -217,8 +227,21 @@ async def analyse_build(bridge, source):
 	sorted_all_combinaison = sorted(all_combinaison, key=lambda gem: gem["m"], reverse=True)
 
 	pool = [g for g in all_combinaison if abs(g["m"] - 1) > 0.001 and g["m"] >= 0.5]
-	dataset = await build_dataset(bridge, groupe_principal["index"], gems, pool, 500)
-	print(dataset)
+	# dataset = await build_dataset(bridge, groupe_principal["index"], gems, pool, 500)
+	# print(dataset)
+
+	data = {}
+	swaps = await measure_swaps(bridge, groupe_principal["index"], gems, gems_available)
+	data["current_dps"] = with_gem["CombinedDPS"]
+	data["k"] = k
+	data["dps_without_gem"] = dps_without_gem
+	data["swaps"] = swaps
+	with open("swaps.json", encoding="utf-8", mode="w") as f:
+		json.dump(data, f, ensure_ascii=False, indent=1)
+
+	for slot, resultats in swaps.items():
+		print(slot, len(resultats))
+
 	# print_tableau(sorted_all_combinaison, 15)
 
 	check = await read_stats(bridge)
